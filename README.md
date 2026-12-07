@@ -87,7 +87,7 @@ The title shows the active account's usage (`menubar_title` setting: `none`, `se
 
 Limit resets appear as a `Resets: 1 left (weekly) · use by Tue 03 Dec` line. When an account is at a limit and has a reset it can use right now, the line starts with ⚡. To use one, run `/limit-reset` inside Claude Code; cc-switcher does not do it for you.
 
-Below the accounts: refresh, switch to the best available account, add an account (opens Terminal, because the sign-in needs a browser), import the current login, remove an account, the auto-switch and notification toggles, MCP server status, start at login, and the data folder.
+Below the accounts: refresh, add an account (opens Terminal, because the sign-in needs a browser), import the current login, remove an account, the auto-switch and notification toggles, MCP server status, start at login, the data folder, and an About item showing the installed version.
 
 ## How it works
 

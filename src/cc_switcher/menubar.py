@@ -415,7 +415,6 @@ class SwitcherApp(_Base):  # type: ignore[misc, valid-type]
         self.menu.add(rumps.separator)
         self._refresh_item = rumps.MenuItem(unique("↻  Refresh usage"), callback=self._on_refresh)
         self.menu.add(self._refresh_item)
-        self.menu.add(rumps.MenuItem(unique("⇄  Switch to best available"), callback=self._on_best))
         self.menu.add(rumps.MenuItem(unique("✚  Add account…"), callback=self._on_add))
         import_title = f"{WARN}  Import current login (not saved yet)" if view.unregistered else "⤓  Import current login"
         self.menu.add(rumps.MenuItem(unique(import_title), callback=self._on_import))
@@ -451,6 +450,9 @@ class SwitcherApp(_Base):  # type: ignore[misc, valid-type]
         login.state = 1 if launchagent.is_installed() else 0
         self.menu.add(login)
         self.menu.add(rumps.MenuItem(unique("Open data folder"), callback=self._on_open_folder))
+        from cc_switcher import __version__
+
+        self.menu.add(rumps.MenuItem(unique(f"About cc-switcher {__version__}"), callback=self._on_about))
 
         self.menu.add(rumps.separator)
         self.menu.add(rumps.MenuItem(unique("⏻  Quit"), callback=rumps.quit_application))
@@ -707,35 +709,10 @@ class SwitcherApp(_Base):  # type: ignore[misc, valid-type]
 
         self._run_async(work, done, "Switching", cleanup)
 
-    def _on_best(self, _sender: Any) -> None:
-        if self._switching:
-            return
-        self._switching = True
+    def _on_about(self, _sender: Any) -> None:
+        from cc_switcher import __version__
 
-        def work() -> Any:
-            from cc_switcher import autoswitch, monitor, store, switcher
-
-            switcher.save_active_login()
-            accounts = store.load_accounts()
-            monitor.refresh_all(accounts, reuse_fresh_seconds=60)  # a recent successful sample is still fresh
-            status = switcher.status()
-            active_id = status.active.id if status.active is not None else None
-            target = autoswitch.choose_target(active_id, accounts, monitor.load_cache(), store.load_settings())
-            if target is not None:
-                switcher.switch_to(target.id)
-            return target
-
-        def done(target: Any) -> None:
-            if target is None:
-                notify("Every other account is at its limit, or its usage is unknown or more than 30 minutes old.", subtitle="No account has room right now")
-            else:
-                notify("New claude sessions use it immediately; running sessions pick it up shortly.", subtitle=f"Switched to {target.name}")
-                self._request(fetch=True)
-
-        def cleanup() -> None:
-            self._switching = False
-
-        self._run_async(work, done, "Switching", cleanup)
+        notify("Menu bar app and `ccs` CLI. Run `ccs --version` in Terminal to check the CLI.", subtitle=f"cc-switcher {__version__}")
 
     def _on_import(self, _sender: Any) -> None:
         def work() -> Any:

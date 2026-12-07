@@ -25,9 +25,11 @@ managed hooks remain Claude-owned. The CLI itself can put unexpectedly oversized
 successors on security's argv; CCS guards its own writes and rejects oversized
 seeds but cannot retroactively prevent that external CLI behavior.
 
-Recovery material is intentionally retained, even after successful reconciliation,
-until a separate, explicitly reviewed cleanup/recovery workflow is implemented.
-Private .credentials.json fallback is the approved exception when Keychain fails.
+After a reaped child whose result is persisted and read back, the operation
+directory and its isolated Keychain item are deleted. They are retained only when
+recovery is required. Private .credentials.json fallback is the approved exception
+when Keychain fails. The child keeps the real HOME: `security` finds the login
+keychain through it, and an overridden HOME made every renewal fail before any request.
 """
 from __future__ import annotations
 
@@ -41,6 +43,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unicodedata
 import uuid
 from pathlib import Path
@@ -49,6 +52,7 @@ from typing import Any
 from cc_switcher import creds, fsutil, keychain, oauth, paths
 from cc_switcher.models import Account
 
+RETRY_BLOCK_SECONDS = 3600
 CHILD_TIMEOUT_SECONDS = 90
 REAP_TIMEOUT_SECONDS = 5
 MAX_CREDENTIAL_BYTES = 1_048_576
@@ -201,7 +205,7 @@ def _grant_fingerprint(login: dict[str, Any]) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _retry_blocks() -> dict[str, dict[str, str]]:
+def _retry_blocks() -> dict[str, dict[str, Any]]:
     if not _exists(_retry_file()):
         return {}
     try:
@@ -212,7 +216,9 @@ def _retry_blocks() -> dict[str, dict[str, str]]:
         for ref, row in blocks.items():
             if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{64}", ref):
                 raise ValueError
-            if not isinstance(row, dict) or set(row) != {"grant_fingerprint", "reason"}:
+            if not isinstance(row, dict) or set(row) not in ({"grant_fingerprint", "reason"}, {"grant_fingerprint", "reason", "blocked_at"}):
+                raise ValueError
+            if "blocked_at" in row and (isinstance(row["blocked_at"], bool) or not isinstance(row["blocked_at"], (int, float))):
                 raise ValueError
             if not isinstance(row["grant_fingerprint"], str) or not re.fullmatch("[0-9a-f]{64}", row["grant_fingerprint"]):
                 raise ValueError
@@ -229,8 +235,13 @@ def guard_retry_locked(account: Account, login: dict[str, Any]) -> None:
     ref = _account_ref(account)
     if ref not in blocks:
         return
-    if blocks[ref]["grant_fingerprint"] == _grant_fingerprint(login):
-        raise RetryBlocked(_FAILED + " Signing in again may help; the exact CLI failure is unknown.")
+    blocked_at = blocks[ref].get("blocked_at")
+    # A block is an hour long: the CLI's real Retry-After is hidden, but a laptop that
+    # was offline must not be locked out forever. Blocks without a timestamp were
+    # written by 0.2.0-0.2.2, where every renewal failed on the HOME defect.
+    live_block = blocked_at is not None and 0 <= time.time() - blocked_at < RETRY_BLOCK_SECONDS
+    if blocks[ref]["grant_fingerprint"] == _grant_fingerprint(login) and live_block:
+        raise RetryBlocked(_FAILED + " It retries automatically after an hour, or sooner if you sign in again.")
     # Do not let an arbitrary/stale input erase the gate. Verify the saved grant.
     try:
         if _saved_login(account) != login:
@@ -243,7 +254,7 @@ def guard_retry_locked(account: Account, login: dict[str, Any]) -> None:
 
 def _block_retry(account: Account, login: dict[str, Any]) -> None:
     blocks = _retry_blocks()
-    blocks[_account_ref(account)] = {"grant_fingerprint": _grant_fingerprint(login), "reason": "cli_outcome_unknown"}
+    blocks[_account_ref(account)] = {"grant_fingerprint": _grant_fingerprint(login), "reason": "cli_outcome_unknown", "blocked_at": time.time()}
     _durable_json(_retry_file(), {"version": 1, "blocks": blocks})
 
 
@@ -270,7 +281,7 @@ def _saved_login(account: Account) -> dict[str, Any]:
 def _assert_distinct_live(account: Account, login: dict[str, Any]) -> None:
     blobs = [creds.parse_blob(keychain.read(paths.claude_keychain_service()))]
     secure_override = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-    secure_directory = (Path(secure_override) if secure_override else paths.home() / ".claude") if secure_override is not None else paths.claude_config_dir()
+    secure_directory = Path(secure_override) if secure_override else paths.claude_config_dir()
     fallback = secure_directory / ".credentials.json"
     if _exists(fallback):
         # Read-only: the live configuration is not ours to chmod or rewrite.
@@ -400,9 +411,12 @@ def _observe_uncertain(account: Account, directory: Path, service: str, attr: st
 def _child_env(directory: Path, attr: str) -> dict[str, str]:
     # Allowlist rather than a provider blacklist: credential FD, API helper, WIF,
     # Node injection, proxies, debug destinations and future overrides stay out.
-    env = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR") if name in os.environ}
+    names = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR",
+             "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy",
+             "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE")
+    env = {name: os.environ[name] for name in names if name in os.environ}
     env.update({
-        "HOME": str(directory), "USER": attr, "LOGNAME": attr,
+        "USER": attr, "LOGNAME": attr,
         "CLAUDE_CONFIG_DIR": str(directory), "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(directory),
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
     })
@@ -430,6 +444,7 @@ def _prepare(account: Account, login: dict[str, Any], attr: str) -> tuple[Path, 
         service = _isolated_service(directory)
         if service != paths.claude_keychain_service() and keychain.read(service) is None:
             break
+        shutil.rmtree(directory, ignore_errors=True)
     else:
         raise RefreshFailed("Could not allocate a distinct isolated credential store; no child was started.")
     operation = {"version": 1, "nonce": uuid.uuid4().hex, "directory": directory.name, "account_ref": _account_ref(account), "stage": "prepared"}
@@ -451,6 +466,31 @@ def _prepare(account: Account, login: dict[str, Any], attr: str) -> tuple[Path, 
     # No copied global settings, CLAUDE.md, MCP config or profile secrets.
     _durable_json(directory / ".claude.json", {"hasCompletedOnboarding": True})
     return directory, service, operation
+
+
+def _cleanup_operation(directory: Path | None, service: str | None) -> None:
+    """Best-effort removal of one finished operation's private copy; never raises."""
+    try:
+        if service is not None and service != paths.claude_keychain_service():
+            keychain.delete(service)
+    except Exception:
+        pass
+    try:
+        root = (paths.app_dir().absolute() / "claude-refresh")
+        if directory is not None and directory.parent == root and not directory.is_symlink() and directory.name.startswith("op-"):
+            shutil.rmtree(directory, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def _discard_unlaunched(operation: dict[str, Any] | None, directory: Path | None, service: str | None) -> None:
+    """No child existed: drop our own journal and copy so nothing stays globally locked."""
+    try:
+        if operation is not None:
+            _remove_owned(_journal(), operation["nonce"])
+    except Exception:
+        return  # ownership uncertain: keep the journal and the copy
+    _cleanup_operation(directory, service)
 
 
 def _usable(login: dict[str, Any]) -> bool:
@@ -520,6 +560,7 @@ def refresh_locked(account: Account, login: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         raise RefreshFailed("Credential ownership could not be verified; no child was started.") from None
 
+    directory = service = operation = None
     try:
         directory, service, operation = _prepare(account, login, attr)
         # Claude itself does not honor our lock. Recheck at the last controllable
@@ -528,12 +569,20 @@ def refresh_locked(account: Account, login: dict[str, Any]) -> dict[str, Any]:
         if _saved_login(account) != login:
             raise RecoveryRequired(_RECOVERY)
         _advance(operation, "launching")
+    except RefreshFailed:
+        # A refusal before the "launching" stage means no child ever existed.
+        _discard_unlaunched(operation, directory, service)
+        raise
     except Exception:
         raise RecoveryRequired(_RECOVERY) from None
 
     argv = [binary, "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", "", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--no-session-persistence", "--prompt-suggestions", "false", "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--model", "haiku", "--effort", "low", "--max-budget-usd", "0.10", "--output-format", "json", "--max-turns", "1", "-p", "Reply with OK only."]
     try:
         child = subprocess.Popen(argv, cwd=directory, env=_child_env(directory, attr), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True, umask=0o077)
+    except (FileNotFoundError, PermissionError, NotADirectoryError):
+        # exec failed (binary replaced or unreadable): Python reaps that child itself.
+        _discard_unlaunched(operation, directory, service)
+        raise RefreshFailed("Claude could not be started; nothing was changed.") from None
     except BaseException as exc:
         _observe_uncertain(account, directory, service, attr)
         if not isinstance(exc, Exception):
@@ -591,6 +640,7 @@ def refresh_locked(account: Account, login: dict[str, Any]) -> dict[str, Any]:
         _remove_owned(_journal(), operation["nonce"])
     except Exception:
         raise RecoveryRequired(_RECOVERY) from None
+    _cleanup_operation(directory, service)
     if failed:
         raise RefreshFailed(_FAILED) from None
     return copy.deepcopy(candidate)

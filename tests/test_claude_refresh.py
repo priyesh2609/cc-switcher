@@ -749,3 +749,106 @@ def test_cli_success_with_an_unusable_bearer_is_not_success(setup, monkeypatch, 
     with fsutil.app_lock(), pytest.raises(engine.RefreshFailed):
         engine.refresh_locked(account, old)
     assert not journal().exists()
+
+
+# --- 0.2.3: renewal must actually reach the Keychain, and must not leak or over-block ---
+
+def test_child_keeps_real_home_so_security_can_find_the_login_keychain(setup, monkeypatch):
+    engine, account, old = setup
+    monkeypatch.setenv("HOME", "/real/home")
+    for key in ("HTTPS_PROXY", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"):
+        monkeypatch.setenv(key, "/x/" + key)
+    calls = spawn(monkeypatch, code=1)
+    with fsutil.app_lock(), pytest.raises(engine.RefreshFailed):
+        engine.refresh_locked(account, old)
+    env = calls[0][1]["env"]
+    assert env["HOME"] == "/real/home"  # `security` resolves the login keychain from HOME
+    assert env["CLAUDE_CONFIG_DIR"] != env["HOME"]
+    assert env["HTTPS_PROXY"] == "/x/HTTPS_PROXY" and env["NODE_EXTRA_CA_CERTS"] == "/x/NODE_EXTRA_CA_CERTS"
+
+
+def _ops():
+    root = paths.app_dir() / "claude-refresh"
+    return sorted(root.iterdir()) if root.exists() else []
+
+
+def test_success_removes_operation_directory_and_isolated_keychain_item(setup, monkeypatch, fake_keychain, samples):
+    engine, account, old = setup
+    rotated = samples.make_login(samples.ACCOUNT_A, "rotated")
+    seen = {}
+
+    def rotate(args, kw):
+        seen["service"] = isolated_service(kw)
+        fake_keychain.put_json(seen["service"], creds.saved_item(rotated))
+
+    spawn(monkeypatch, rotate)
+    with fsutil.app_lock():
+        assert engine.refresh_locked(account, old) == rotated
+    assert _ops() == []
+    assert seen["service"] not in fake_keychain.items
+    assert fake_keychain.get_json(account.keychain_service) == {"claudeAiOauth": rotated}
+
+
+def test_failed_run_also_cleans_up_but_keeps_retry_block(setup, monkeypatch, fake_keychain):
+    engine, account, old = setup
+    seen = {}
+    spawn(monkeypatch, lambda a, kw: seen.update(service=isolated_service(kw)), code=1)
+    with fsutil.app_lock(), pytest.raises(engine.RefreshFailed):
+        engine.refresh_locked(account, old)
+    assert _ops() == [] and seen["service"] not in fake_keychain.items
+    assert not journal().exists()
+    assert (paths.app_dir() / "claude-refresh-retry-blocks.json").exists()
+
+
+def test_launch_oserror_means_no_child_so_no_global_lockout(setup, monkeypatch, fake_keychain):
+    engine, account, old = setup
+
+    def popen(*a, **k):
+        raise FileNotFoundError("claude vanished")
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    with fsutil.app_lock():
+        with pytest.raises(engine.RefreshFailed) as info:
+            engine.refresh_locked(account, old)
+        assert not isinstance(info.value, engine.RetryBlocked)
+        engine.guard_locked()
+        engine.guard_retry_locked(account, old)  # a launch that never happened blocks nothing
+    assert not journal().exists() and _ops() == []
+
+
+def test_pre_launch_refusal_clears_journal(setup, monkeypatch):
+    engine, account, old = setup
+    real = engine._assert_distinct_live
+    state = {"n": 0}
+
+    def second_call_refuses(acc, login):
+        state["n"] += 1
+        if state["n"] == 2:
+            raise engine.RefreshFailed("shared with a live login")
+        return real(acc, login)
+
+    monkeypatch.setattr(engine, "_assert_distinct_live", second_call_refuses)
+    calls = spawn(monkeypatch)
+    with fsutil.app_lock():
+        with pytest.raises(engine.RefreshFailed):
+            engine.refresh_locked(account, old)
+        engine.guard_locked()
+    assert calls == [] and _ops() == []
+
+
+def test_retry_block_expires_after_an_hour_and_legacy_blocks_are_released(setup, monkeypatch):
+    engine, account, old = setup
+    spawn(monkeypatch, code=1)
+    now = {"t": 1_000_000.0}
+    monkeypatch.setattr(engine.time, "time", lambda: now["t"])
+    with fsutil.app_lock():
+        with pytest.raises(engine.RefreshFailed):
+            engine.refresh_locked(account, old)
+        now["t"] += 3599
+        with pytest.raises(engine.RetryBlocked):
+            engine.guard_retry_locked(account, old)
+        now["t"] += 2
+        engine.guard_retry_locked(account, old)  # transient failure: an hour later it may retry
+        # A block written by 0.2.0-0.2.2 has no timestamp; those were caused by the HOME defect.
+        engine._durable_json(engine._retry_file(), {"version": 1, "blocks": {engine._account_ref(account): {"grant_fingerprint": engine._grant_fingerprint(old), "reason": "cli_outcome_unknown"}}})
+        engine.guard_retry_locked(account, old)

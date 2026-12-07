@@ -57,7 +57,7 @@ If you already cloned the repository, fetch the pushed commit and check out the 
 
 ```bash
 ccs add --label work         # repeat for each other account, signing in separately
-ccs --version                # 0.2.2 includes credential import and token/usage hardening; also check the source commit above
+ccs --version                # 0.2.3 includes credential import and token/usage hardening; also check the source commit above
 ccs doctor
 ccs list
 ```
@@ -243,7 +243,7 @@ Claude Code may use a plaintext recovery file with `0600` permissions in a priva
 
 Example: at 09:00 `ccs list` shows `work` at 62% session. At 09:12 Anthropic rate-limits the usage request, so the 09:12 refresh fails. `ccs list` now shows `62%~` with `12m ago (stale)` in the UPDATED column, and the menu bar title reads `62%~` with a first menu line saying the number is from 12m ago (last refresh: rate limited).
 
-cc-switcher keeps the last good numbers when a transient refresh fails (for example, rate limit or offline) and shows their age. It also ignores numbers that are too old when it decides on a switch: auto-switch ignores the active account's numbers after 15 minutes, and `ccs next` and "Switch to best available" ignore another account's numbers after 30 minutes.
+cc-switcher keeps the last good numbers when a transient refresh fails (for example, rate limit or offline) and shows their age. It also ignores numbers that are too old when it decides on a switch: auto-switch ignores the active account's numbers after 15 minutes, and `ccs next` ignores another account's numbers after 30 minutes.
 
 If no good numbers were fetched, or the login is reported unusable, usage can show an error instead. `ccs usage <account>` says why the last refresh failed, and `ccs usage --json` has `age_seconds`, `stale`, `last_error` and `last_error_at` for scripts. If sign-in has expired, you may need to add the account again; cc-switcher will not reauthenticate automatically.
 
