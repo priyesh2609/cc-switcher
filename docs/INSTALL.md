@@ -57,7 +57,7 @@ If you already cloned the repository, fetch the pushed commit and check out the 
 
 ```bash
 ccs add --label work         # repeat for each other account, signing in separately
-ccs --version                # 0.2.3 includes credential import and token/usage hardening; also check the source commit above
+ccs --version                # 0.2.4 trusts the macOS Keychain CAs (corporate proxies); also check the source commit above
 ccs doctor
 ccs list
 ```
@@ -259,6 +259,7 @@ While an account waits, its last good usage may remain visible as stale. If sche
 - The menu bar reuses a successful sample less than 60 seconds old. For example, three refresh actions within nine seconds use one usage response; the old code made three requests. Explicit CLI refreshes still request fresh data, subject to backoff.
 - Redacted 429 diagnostics go to `~/Library/Logs/cc-switcher/menubar.err.log`: time, a hashed account reference, endpoint, status, allowlisted error type and retry wait. They never contain tokens, response bodies, or server free text. `ccs usage <account> --json` includes the same account reference when details are available.
 - "offline": no connection, or Anthropic could not be reached. It clears by itself once the network is back.
+- Behind a TLS-inspecting corporate proxy (Netskope, Zscaler and similar): cc-switcher verifies certificates against the macOS trust store, so it works once IT has installed the proxy's root CA in the Keychain. Check with `security verify-cert -c <proxy-ca.pem> -p basic`. Versions before 0.2.4 used only OpenSSL's bundled certificates and showed "offline" whenever the proxy intercepted the request. The proxy can read the requests it decrypts, including the bearer token they carry.
 - "token needs refresh": the active account's token has expired. cc-switcher does not directly refresh the live login; use Claude Code with that account, then retry usage. If the login cannot be renewed, sign-in again may be necessary.
 - "unexpected reply" or an HTTP error that does not go away: check for a cc-switcher update; Claude Code or Anthropic may have changed the endpoint.
 
