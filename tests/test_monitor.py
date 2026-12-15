@@ -374,7 +374,10 @@ def test_the_usage_request_is_made_outside_the_app_lock(world):
         ("refresh_needs_login", "auth_expired"),
         ("refresh_opaque_failure", "refresh_paused"),
         ("refresh_retry_blocked", "refresh_paused"),
+        ("refresh_login_rejected", "refresh_rejected"),
         ("refresh_recovery_required", "refresh_recovery_required"),
+        ("network_proxy_untrusted", "tls_untrusted"),
+        ("network_unreachable", "network"),
         ("usage_401", "auth_expired"),
         ("usage_403", "auth_expired"),
         ("usage_429", "rate_limited"),
@@ -406,6 +409,7 @@ def test_every_failure_becomes_an_error_snapshot_and_nothing_raises(world, monke
             "refresh_needs_login": claude_refresh.NeedsLogin,
             "refresh_opaque_failure": claude_refresh.RefreshFailed,
             "refresh_retry_blocked": claude_refresh.RetryBlocked,
+            "refresh_login_rejected": claude_refresh.LoginRejected,
             "refresh_recovery_required": claude_refresh.RecoveryRequired,
         }[setup]
 
@@ -413,6 +417,17 @@ def test_every_failure_becomes_an_error_snapshot_and_nothing_raises(world, monke
             raise failure("simulated isolated renewal failure")
 
         monkeypatch.setattr(claude_refresh, "refresh_locked", fail_refresh)
+    elif setup.startswith("network_"):
+        from cc_switcher import http_transport
+
+        store.save_settings(Settings(claude_refresh_enabled=True))
+        put_saved(world, ACCT_B, make_login(ACCOUNT_B, "saved-b", EXPIRED_MS))
+        code = "tls_untrusted" if setup == "network_proxy_untrusted" else "network"
+
+        def no_route(**kwargs):
+            raise http_transport.NetworkUnavailable(code)
+
+        monkeypatch.setattr(http_transport, "probe_anthropic", no_route)
     elif setup.startswith("usage_"):
         server.replies["sk-ant-oat01-fake-saved-b"] = {
             "usage_401": http_error(401),
@@ -2854,3 +2869,11 @@ def test_full_poll_does_not_restore_cache_for_an_account_removed_in_flight(world
     monkeypatch.setattr(monitor, "_refresh", fetch)
     monitor.refresh_all(delay_between=0, now=T0)
     assert ACCT_B.id not in read_cache_file()["snapshots"]
+
+
+def test_tls_and_rejection_codes_are_described_for_people():
+    for code in ("tls_untrusted", "refresh_rejected"):
+        assert monitor.describe_error(code) != code
+    assert "certificate" in monitor.describe_error("tls_untrusted")
+    assert "tls_untrusted" not in monitor.PERMANENT_ERRORS  # a proxy problem never wipes the last good numbers
+    assert "refresh_rejected" not in monitor.PERMANENT_ERRORS

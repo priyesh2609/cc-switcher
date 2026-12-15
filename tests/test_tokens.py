@@ -742,3 +742,101 @@ def test_kept_login_is_saved_when_the_item_is_gone_but_the_account_is_registered
 
     assert tokens.access_token_for(ACCT_B, now_ms=NOW_MS) == "sk-ant-oat01-REFRESHED"
     assert saved_login(fake_keychain, ACCT_B)["refreshToken"] == "sk-ant-ort01-ROTATED"
+
+
+# --- 0.2.5: a recovery journal must not stop plain reads; network preflight before renewal ---
+
+def _journal_blocks_everything(monkeypatch, which="guard_locked"):
+    from cc_switcher import claude_refresh
+
+    def blocked():
+        raise claude_refresh.RecoveryRequired("journal or login marker present")
+
+    monkeypatch.setattr(claude_refresh, which, blocked)
+
+
+@pytest.mark.parametrize("guard", ["guard_locked", "guard_no_login_locked"])
+def test_recovery_journal_does_not_stop_reading_a_valid_token(fake_keychain, monkeypatch, guard):
+    put_live(fake_keychain, make_login(ACCOUNT_B, "live-b", expires_at_ms=FUTURE))
+    put_saved(fake_keychain, ACCT_A, make_login(ACCOUNT_A, "a", expires_at_ms=FUTURE))
+    _journal_blocks_everything(monkeypatch, guard)
+    assert tokens.access_token_for(ACCT_A, now_ms=NOW_MS) == "sk-ant-oat01-fake-a"
+    assert tokens.access_token_for(ACCT_B, now_ms=NOW_MS) == "sk-ant-oat01-fake-live-b"
+
+
+def test_recovery_journal_still_stops_renewing_an_expired_login(fake_keychain, monkeypatch):
+    from cc_switcher import claude_refresh
+
+    put_live(fake_keychain, make_login(ACCOUNT_B, "live-b", expires_at_ms=FUTURE))
+    put_saved(fake_keychain, ACCT_A, make_login(ACCOUNT_A, "a", expires_at_ms=PAST))
+    _journal_blocks_everything(monkeypatch)
+    with pytest.raises(claude_refresh.RecoveryRequired):
+        tokens.access_token_for(ACCT_A, now_ms=NOW_MS)  # refresh_locked would fail the test if reached
+
+
+def test_recovery_journal_still_stops_saving_a_kept_login(fake_keychain, monkeypatch):
+    from cc_switcher import claude_refresh
+
+    put_live(fake_keychain, make_login(ACCOUNT_A, "live-a", expires_at_ms=FUTURE))
+    put_saved(fake_keychain, ACCT_B, make_login(ACCOUNT_B, "B1", expires_at_ms=FUTURE))
+    successor = make_login(ACCOUNT_B, "successor", expires_at_ms=FUTURE)
+    tokens._UNSAVED[ACCT_B.id] = ("sk-ant-ort01-fake-B1", successor)
+    _journal_blocks_everything(monkeypatch)
+    with pytest.raises(claude_refresh.RecoveryRequired):
+        tokens.access_token_for(ACCT_B, now_ms=NOW_MS)
+    assert saved_login(fake_keychain, ACCT_B)["refreshToken"] == "sk-ant-ort01-fake-B1"  # nothing was written
+
+
+@pytest.mark.parametrize("code", ["tls_untrusted", "network"])
+def test_unreachable_anthropic_stops_a_renewal_before_any_child_or_schedule_slot(fake_keychain, monkeypatch, code):
+    from cc_switcher import http_transport, refresh_schedule
+
+    put_live(fake_keychain, make_login(ACCOUNT_B, "live-b", expires_at_ms=FUTURE))
+    put_saved(fake_keychain, ACCT_A, make_login(ACCOUNT_A, "a", expires_at_ms=PAST))
+
+    def no_route(**kwargs):
+        raise http_transport.NetworkUnavailable(code)
+
+    monkeypatch.setattr(http_transport, "probe_anthropic", no_route)
+    monkeypatch.setattr(refresh_schedule, "reserve", lambda *a, **k: pytest.fail("reserved a slot with no network"))
+    with pytest.raises(http_transport.NetworkUnavailable) as info:
+        tokens.access_token_for(ACCT_A, now_ms=NOW_MS)
+    assert info.value.code == code
+
+
+def test_network_probe_is_skipped_when_no_renewal_is_needed(fake_keychain, monkeypatch):
+    from cc_switcher import http_transport
+
+    monkeypatch.setattr(http_transport, "probe_anthropic", lambda **k: pytest.fail("probed without renewing"))
+    put_live(fake_keychain, make_login(ACCOUNT_B, "live-b", expires_at_ms=FUTURE))
+    put_saved(fake_keychain, ACCT_A, make_login(ACCOUNT_A, "a", expires_at_ms=FUTURE))
+    assert tokens.access_token_for(ACCT_A, now_ms=NOW_MS) == "sk-ant-oat01-fake-a"
+
+
+def test_account_rejected_twice_is_not_a_candidate_for_anothers_schedule_slot(fake_keychain, monkeypatch):
+    """One account's second rejection (NeedsLogin from its retry gate) must only drop it from the queue."""
+    from cc_switcher import claude_refresh, refresh_schedule, store
+
+    put_live(fake_keychain, make_login(ACCOUNT_B, "live-b", expires_at_ms=FUTURE))
+    third = ("cccccccc-0000-0000-0000-000000000003", "0000000c-0000-0000-0000-00000000000c")
+    acct_c = account_for(third, "other@example.com")
+    for account, ident, tag in ((ACCT_A, ACCOUNT_A, "a"), (acct_c, third, "c")):
+        put_saved(fake_keychain, account, make_login(ident, tag, expires_at_ms=PAST))
+    store.save_accounts([ACCT_A, acct_c])
+
+    def gate(account, login):
+        if account.id == acct_c.id:
+            raise claude_refresh.NeedsLogin("rejected twice")
+
+    monkeypatch.setattr(claude_refresh, "guard_retry_locked", gate)
+    seen = {}
+
+    def reserve(account_id, *, is_eligible):
+        seen["a"] = is_eligible(refresh_schedule._reference(ACCT_A.id))
+        seen["c"] = is_eligible(refresh_schedule._reference(acct_c.id))
+        raise refresh_schedule.RefreshQueued("stop here")
+
+    monkeypatch.setattr(refresh_schedule, "reserve", reserve)
+    with pytest.raises(refresh_schedule.RefreshQueued):
+        tokens.access_token_for(ACCT_A, now_ms=NOW_MS)
+    assert seen == {"a": True, "c": False}

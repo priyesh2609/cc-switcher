@@ -22,6 +22,45 @@ def _tls_context() -> ssl.SSLContext:
     return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
 
+# A host Claude Code's renewal talks to. Any HTTP answer from it proves DNS, routing and TLS all work.
+ANTHROPIC_PROBE_URL = "https://platform.claude.com/"
+
+_UNAVAILABLE = {
+    "tls_untrusted": (
+        "HTTPS to Anthropic presented a certificate this Mac does not trust. Usual causes: a TLS-inspecting proxy "
+        "such as Netskope (ask IT to install its root certificate in the System keychain), a captive-portal "
+        "login page, or a wrong system clock."
+    ),
+    "network": "Could not reach Anthropic.",
+}
+
+
+class NetworkUnavailable(Exception):
+    """Anthropic cannot be reached over verified HTTPS right now. ``code`` is ``tls_untrusted`` or ``network``."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code if code in _UNAVAILABLE else "network"
+        super().__init__(_UNAVAILABLE[self.code])
+
+
+def classify_transport_error(exc: BaseException) -> str:
+    """``tls_untrusted`` for a certificate the system does not trust, else ``network``.
+
+    The two read very differently to a person: the first is fixed once by trusting the proxy's root
+    CA, the second by getting online. Only certificate-verification failures count as the first;
+    any other TLS or socket error is treated as plain network trouble.
+    """
+    seen: list[BaseException] = []
+    current: BaseException | None = exc
+    while current is not None and current not in seen and len(seen) < 4:
+        if isinstance(current, ssl.SSLCertVerificationError):
+            return "tls_untrusted"
+        seen.append(current)
+        reason = current.reason if isinstance(current, urllib.error.URLError) else None
+        current = reason if isinstance(reason, BaseException) else (current.__cause__ or current.__context__)
+    return "network"
+
+
 class _CredentialRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # A 302 from /usage to outside.test would otherwise forward its bearer;
@@ -29,6 +68,27 @@ class _CredentialRedirectHandler(urllib.request.HTTPRedirectHandler):
         if any(name.casefold() == "authorization" for name, _ in req.header_items()):
             raise urllib.error.HTTPError(req.full_url, code, "Refusing an authenticated redirect", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def probe_anthropic(*, url: str = ANTHROPIC_PROBE_URL, timeout: float = 5.0) -> None:
+    """Return quietly if ``url`` answers over verified HTTPS; raise ``NetworkUnavailable`` otherwise.
+
+    Sends no credentials. An HTTP error status (403, 404 ...) still proves the connection works.
+    """
+    request = urllib.request.Request(url, method="HEAD")
+    try:
+        response = open_without_user_agent(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:  # pragma: no cover - defensive
+            pass
+        return
+    except Exception as exc:
+        raise NetworkUnavailable(classify_transport_error(exc)) from None
+    close = getattr(response, "close", None)
+    if callable(close):
+        close()
 
 
 def open_without_user_agent(request: urllib.request.Request, *, timeout: float):

@@ -99,6 +99,10 @@ def _menu_error(code: str | None) -> str:
         return f"{WARN} Token refresh schedule error — check disk space and app data permissions"
     if code == "network":
         return f"{WARN} Can’t reach Anthropic"
+    if code == "tls_untrusted":
+        return f"{WARN} Proxy certificate not trusted — run `ccs doctor --online`"
+    if code == "refresh_rejected":
+        return f"{WARN} Claude rejected this login — retries in a few hours"
     if code == "token_stale":
         return f"{WARN} Login needs a refresh — use `claude` once"
     return f"{WARN} Usage unavailable ({cli.short_error_text(code)})"

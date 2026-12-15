@@ -39,7 +39,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from cc_switcher import claude_refresh, fsutil, keychain, oauth, paths, refresh_schedule, store, tokens, usage
+from cc_switcher import claude_refresh, fsutil, http_transport, keychain, oauth, paths, refresh_schedule, store, tokens, usage
 from cc_switcher.models import (
     Account,
     BreakdownRow,
@@ -86,6 +86,8 @@ ERROR_MESSAGES = {
     "refresh_schedule_error": "Token refresh schedule unavailable; check disk space and app data permissions.",
     "refresh_recovery_required": "Credential recovery required before changing accounts.",
     "refresh_paused": "Automatic token refresh paused after an uncertain Claude Code failure.",
+    "refresh_rejected": "Claude rejected this saved login; it is retried once after a few hours.",
+    "tls_untrusted": "HTTPS presented a certificate this Mac does not trust (a TLS-inspecting proxy, captive portal or wrong clock?).",
     "refresh_disabled": "Automatic CLI renewal disabled; switch to this account and use Claude Code.",
     "auth_expired": "Sign-in expired. Add the account again.",
     "rate_limited": "Rate-limited by the usage endpoint; will retry shortly.",
@@ -641,6 +643,10 @@ def _refresh(
         return fail("token_stale")
     except claude_refresh.RecoveryRequired:
         return fail("refresh_recovery_required")
+    except claude_refresh.LoginRejected:
+        return fail("refresh_rejected")
+    except http_transport.NetworkUnavailable as exc:
+        return fail(exc.code)
     except claude_refresh.NeedsLogin:
         return fail("auth_expired")
     except claude_refresh.RefreshDisabled:

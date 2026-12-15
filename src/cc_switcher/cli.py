@@ -180,6 +180,12 @@ def error_text(code: str | None) -> str:
         return "automatic CLI renewal disabled — switch to this account and use Claude Code, or opt in to experimental renewal"
     if code == "network":
         return "couldn't reach Anthropic — check your internet connection"
+    if code == "tls_untrusted":
+        return ("HTTPS presented a certificate this Mac does not trust (a TLS-inspecting proxy such as Netskope, "
+                "a captive portal, or a wrong clock) — run `ccs doctor --online` for the fix")
+    if code == "refresh_rejected":
+        return ("Claude rejected this saved login — it is retried once after a few hours; "
+                "if it fails again, run `ccs add` to sign in again")
     if code == "keychain_error":
         return "couldn't read the Keychain — unlock your login keychain (choose Always Allow if macOS asks)"
     if code == "busy":
@@ -207,6 +213,8 @@ def short_error_text(code: str | None) -> str:
         "refresh_paused": "automatic refresh paused",
         "refresh_disabled": "automatic renewal disabled",
         "network": "offline",
+        "tls_untrusted": "proxy certificate untrusted",
+        "refresh_rejected": "login rejected",
         "bad_response": "bad response",
         "keychain_error": "Keychain locked",
         "busy": "busy",
@@ -1272,6 +1280,32 @@ def _check_online() -> list[Check]:
     return [Check("fail", f"usage for {account.name}: {error_text(snapshot.error)}")]
 
 
+_TLS_HOSTS = ("api.anthropic.com", "platform.claude.com")
+_TLS_PROXY_HINT = (
+    "Ask IT for the proxy's root CA and add it to the System keychain as trusted; check it with "
+    "`security verify-cert -c <proxy-ca.pem> -p basic`. Netskope's is usually "
+    "/Library/Application Support/Netskope/STAgent/data/nscacert.pem"
+)
+
+
+def _check_tls() -> list[Check]:
+    """Can this Mac reach Anthropic over verified HTTPS? Tells a re-signing proxy from being offline."""
+    transport = _mod("http_transport")
+    checks: list[Check] = []
+    for host in _TLS_HOSTS:
+        try:
+            transport.probe_anthropic(url=f"https://{host}/")
+        except transport.NetworkUnavailable as exc:
+            if exc.code == "tls_untrusted":
+                checks.append(Check("fail", f"HTTPS to {host}: a certificate this Mac does not trust "
+                                            "(a TLS-inspecting proxy, a captive portal or a wrong clock)", _TLS_PROXY_HINT))
+            else:
+                checks.append(Check("fail", f"HTTPS to {host}: could not connect", "Check your internet connection or VPN, then run this again"))
+        else:
+            checks.append(Check("ok", f"HTTPS to {host} is reachable and trusted"))
+    return checks
+
+
 def _doctor_checks(online: bool) -> list[Check]:
     results: list[Check] = []
 
@@ -1296,6 +1330,7 @@ def _doctor_checks(online: bool) -> list[Check]:
     run(_check_launchagent)
     run(_check_mcp)
     if online:
+        run(_check_tls)
         run(_check_online)
     return results
 

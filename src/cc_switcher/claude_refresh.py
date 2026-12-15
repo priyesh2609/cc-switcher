@@ -53,6 +53,10 @@ from cc_switcher import creds, fsutil, keychain, oauth, paths
 from cc_switcher.models import Account
 
 RETRY_BLOCK_SECONDS = 3600
+# After Claude clears the login it was given (it rejected the grant), wait this long and try once more:
+# the cause may have been a network or proxy hiccup rather than a revoked token. A second clear means
+# the grant really is dead, and only signing in again helps.
+REJECTED_RETRY_SECONDS = 4 * 3600
 CHILD_TIMEOUT_SECONDS = 90
 REAP_TIMEOUT_SECONDS = 5
 MAX_CREDENTIAL_BYTES = 1_048_576
@@ -78,8 +82,15 @@ class RetryBlocked(RefreshFailed):
     """Unknown previous outcome: automatic retries of this grant are paused."""
 
 
+class LoginRejected(RetryBlocked):
+    """Claude cleared the login it was given: it rejected this grant. Retried once after a pause."""
+
+
 _RECOVERY = "An isolated Claude operation needs manual recovery; credentials were retained."
 _FAILED = "Claude refresh did not establish success; automatic retry is paused for this saved grant."
+_REJECTED = "Claude rejected this saved login. It is retried once after a few hours; if it is rejected again, sign in again."
+_REJECTED_TWICE = "Claude rejected this saved login twice; sign in again with `ccs add`."
+_CLEARED = "cli_login_cleared"
 
 
 def _journal() -> Path:
@@ -216,13 +227,20 @@ def _retry_blocks() -> dict[str, dict[str, Any]]:
         for ref, row in blocks.items():
             if not isinstance(ref, str) or not re.fullmatch("[0-9a-f]{64}", ref):
                 raise ValueError
-            if not isinstance(row, dict) or set(row) not in ({"grant_fingerprint", "reason"}, {"grant_fingerprint", "reason", "blocked_at"}):
+            if not isinstance(row, dict) or set(row) not in (
+                {"grant_fingerprint", "reason"}, {"grant_fingerprint", "reason", "blocked_at"},
+                {"grant_fingerprint", "reason", "blocked_at", "strikes"},
+            ):
+                raise ValueError
+            if "strikes" in row and (isinstance(row["strikes"], bool) or not isinstance(row["strikes"], int) or row["strikes"] < 1):
                 raise ValueError
             if "blocked_at" in row and (isinstance(row["blocked_at"], bool) or not isinstance(row["blocked_at"], (int, float))):
                 raise ValueError
             if not isinstance(row["grant_fingerprint"], str) or not re.fullmatch("[0-9a-f]{64}", row["grant_fingerprint"]):
                 raise ValueError
-            if row["reason"] != "cli_outcome_unknown":
+            if row["reason"] not in ("cli_outcome_unknown", _CLEARED):
+                raise ValueError
+            if row["reason"] == _CLEARED and ("blocked_at" not in row or "strikes" not in row):
                 raise ValueError
         return blocks
     except Exception:
@@ -235,6 +253,14 @@ def guard_retry_locked(account: Account, login: dict[str, Any]) -> None:
     ref = _account_ref(account)
     if ref not in blocks:
         return
+    row = blocks[ref]
+    if row["reason"] == _CLEARED:
+        if row["grant_fingerprint"] == _grant_fingerprint(login):
+            if row["strikes"] >= 2:
+                raise NeedsLogin(_REJECTED_TWICE)
+            if 0 <= time.time() - row["blocked_at"] < REJECTED_RETRY_SECONDS:
+                raise LoginRejected(_REJECTED)
+            return  # pause over: one more attempt. The row stays so a second clear is counted.
     blocked_at = blocks[ref].get("blocked_at")
     # A block is an hour long: the CLI's real Retry-After is hidden, but a laptop that
     # was offline must not be locked out forever. Blocks without a timestamp were
@@ -254,8 +280,34 @@ def guard_retry_locked(account: Account, login: dict[str, Any]) -> None:
 
 def _block_retry(account: Account, login: dict[str, Any]) -> None:
     blocks = _retry_blocks()
-    blocks[_account_ref(account)] = {"grant_fingerprint": _grant_fingerprint(login), "reason": "cli_outcome_unknown", "blocked_at": time.time()}
+    ref, fingerprint = _account_ref(account), _grant_fingerprint(login)
+    previous = blocks.get(ref)
+    if previous and previous["reason"] == _CLEARED and previous["grant_fingerprint"] == fingerprint:
+        # The same grant was already rejected once. An opaque failure must not erase that count, or a
+        # dead grant would never reach "sign in again": keep the strikes and restart the pause.
+        blocks[ref] = {**previous, "blocked_at": time.time()}
+    else:
+        blocks[ref] = {"grant_fingerprint": fingerprint, "reason": "cli_outcome_unknown", "blocked_at": time.time()}
     _durable_json(_retry_file(), {"version": 1, "blocks": blocks})
+
+
+def _block_rejected(account: Account, login: dict[str, Any]) -> int:
+    """Record that Claude cleared ``login``'s grant; returns how many times in a row."""
+    blocks = _retry_blocks()
+    ref, fingerprint = _account_ref(account), _grant_fingerprint(login)
+    previous = blocks.get(ref)
+    strikes = 1
+    if previous and previous["reason"] == _CLEARED and previous["grant_fingerprint"] == fingerprint:
+        strikes = previous["strikes"] + 1
+    blocks[ref] = {"grant_fingerprint": fingerprint, "reason": _CLEARED, "blocked_at": time.time(), "strikes": strikes}
+    _durable_json(_retry_file(), {"version": 1, "blocks": blocks})
+    return strikes
+
+
+def _forget_retry_block(account: Account) -> None:
+    blocks = _retry_blocks()
+    if blocks.pop(_account_ref(account), None) is not None:
+        _durable_json(_retry_file(), {"version": 1, "blocks": blocks})
 
 
 def _validate_login(account: Account, login: Any) -> dict[str, Any]:
@@ -272,6 +324,35 @@ def _login_from_blob(account: Account, blob: Any) -> dict[str, Any]:
     if not isinstance(blob, dict) or set(blob) != {creds.LOGIN_KEY}:
         raise RecoveryRequired(_RECOVERY)
     return _validate_login(account, blob[creds.LOGIN_KEY])
+
+
+class _Cleared:
+    """Claude emptied the login it was given: both tokens blank, the account's own identity kept."""
+
+    def __repr__(self) -> str:
+        return "<cleared login>"
+
+
+CLEARED = _Cleared()
+
+
+def _login_or_cleared(account: Account, blob: Any) -> dict[str, Any] | _Cleared:
+    """Like ``_login_from_blob``, but recognises exactly the shape Claude leaves after rejecting a grant.
+
+    Anything else that is not a valid login (extra keys, another account's identity, only one token
+    blanked) still raises, because those cannot be told apart from corruption or a half-written successor.
+    """
+    if isinstance(blob, dict) and set(blob) == {creds.LOGIN_KEY}:
+        login = blob[creds.LOGIN_KEY]
+        if (
+            isinstance(login, dict)
+            and login.get("accessToken") in ("", None)
+            and login.get("refreshToken") in ("", None)
+            and creds.identity(login) == (account.account_uuid, account.organization_uuid)
+            and creds.login_account_id(login) == account.id
+        ):
+            return CLEARED
+    return _login_from_blob(account, blob)
 
 
 def _saved_login(account: Account) -> dict[str, Any]:
@@ -384,12 +465,12 @@ def _inventory(account: Account, directory: Path, service: str, attr: str) -> li
         try:
             blob = _read_isolated(service, attr)
             if blob is not None:
-                candidates.append(_login_from_blob(account, blob))
+                candidates.append(_login_or_cleared(account, blob))
         except Exception:
             failed = True
         try:
             if ".credentials.json" in names:
-                candidates.append(_login_from_blob(account, _read_private_json(Path(".credentials.json"), dir_fd=directory_fd)))
+                candidates.append(_login_or_cleared(account, _read_private_json(Path(".credentials.json"), dir_fd=directory_fd)))
         except Exception:
             failed = True
         if failed:
@@ -590,6 +671,7 @@ def refresh_locked(account: Account, login: dict[str, Any]) -> dict[str, Any]:
         raise RecoveryRequired(_RECOVERY) from None
 
     failed = False
+    rejected = 0
     try:
         code = child.wait(timeout=CHILD_TIMEOUT_SECONDS)
         failed = code != 0
@@ -623,24 +705,42 @@ def refresh_locked(account: Account, login: dict[str, Any]) -> dict[str, Any]:
         if not quiescent:
             raise RecoveryRequired(_RECOVERY)
         _advance(operation, "reaped")
-        changed = []
-        for candidate in candidates:
-            if candidate != login and candidate not in changed:
-                changed.append(candidate)
-        if len(changed) > 1:
-            raise RecoveryRequired(_RECOVERY)
-        candidate = changed[0] if changed else login
-        _persist(account, login, candidate, attr)
-        failed = failed or not _usable(candidate)
-        if failed:
-            _block_retry(account, candidate)
-        # Read back again immediately before releasing global exclusion.
-        if _saved_login(account) != candidate:
-            raise RecoveryRequired(_RECOVERY)
-        _remove_owned(_journal(), operation["nonce"])
+        if any(item is CLEARED for item in candidates):
+            # Claude emptied the login we gave it: it rejected the grant. Nothing of value is in the
+            # private copy (both tokens are blank) and the saved login is untouched, so release the
+            # global journal and pause only this account. Any mix with another copy stays ambiguous.
+            if not all(item is CLEARED for item in candidates) or _saved_login(account) != login:
+                raise RecoveryRequired(_RECOVERY)
+            rejected = _block_rejected(account, login)
+            _remove_owned(_journal(), operation["nonce"])
+        else:
+            changed = []
+            for candidate in candidates:
+                if candidate != login and candidate not in changed:
+                    changed.append(candidate)
+            if len(changed) > 1:
+                raise RecoveryRequired(_RECOVERY)
+            candidate = changed[0] if changed else login
+            _persist(account, login, candidate, attr)
+            failed = failed or not _usable(candidate)
+            if failed:
+                _block_retry(account, candidate)
+            else:
+                try:
+                    _forget_retry_block(account)
+                except Exception:
+                    # Best effort: the renewal is complete and verified below. A row left behind names the
+                    # old grant, and the next guard drops it as soon as the grant has changed.
+                    pass
+            # Read back again immediately before releasing global exclusion.
+            if _saved_login(account) != candidate:
+                raise RecoveryRequired(_RECOVERY)
+            _remove_owned(_journal(), operation["nonce"])
     except Exception:
         raise RecoveryRequired(_RECOVERY) from None
     _cleanup_operation(directory, service)
+    if rejected:
+        raise (NeedsLogin(_REJECTED_TWICE) if rejected >= 2 else LoginRejected(_REJECTED)) from None
     if failed:
         raise RefreshFailed(_FAILED) from None
     return copy.deepcopy(candidate)

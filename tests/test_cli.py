@@ -1850,3 +1850,68 @@ def test_the_example_fixtures_render_correctly_end_to_end(world, capsys):
     assert row[header.index("CREDITS") + 1] == "$0.00 extra" and row[header.index("LIMIT RESETS") + 1] == "—"
     menu = menubar.compact_usage_lines(snapshot)
     assert EXAMPLE_EXTRA_LINE in menu and "Weekly use: Claude Code 31%" in menu and not any("Resets" in l for l in menu)
+
+
+# --- 0.2.5: proxy trust and rejected logins in plain words; doctor --online checks TLS ---
+
+def test_error_text_explains_a_proxy_certificate_and_a_rejected_login():
+    tls = cli.error_text("tls_untrusted")
+    assert "certificate" in tls and "ccs doctor --online" in tls
+    assert "offline" not in cli.short_error_text("tls_untrusted")
+    assert cli.short_error_text("tls_untrusted") != cli.short_error_text("network")
+    rejected = cli.error_text("refresh_rejected")
+    assert "rejected" in rejected and "ccs add" in rejected
+    assert cli.short_error_text("refresh_rejected") != "refresh_rejected"
+
+
+def test_menu_lines_name_a_proxy_certificate_problem(world):
+    line = menubar.entry_lines(entry(make_snapshot(ok=False, error="tls_untrusted")))
+    assert any("certificate" in text.lower() for text in line)
+    plain = menubar.entry_lines(entry(make_snapshot(ok=False, error="tls_untrusted"), stale=True, error="tls_untrusted"))
+    assert "Can’t reach Anthropic" not in " ".join(plain)
+
+
+HOSTS = ("https://api.anthropic.com/", "https://platform.claude.com/")
+
+
+def test_doctor_online_reports_tls_to_both_anthropic_hosts(healthy, monkeypatch, capsys):
+    from cc_switcher import http_transport
+
+    seen = []
+    monkeypatch.setattr(http_transport, "probe_anthropic", lambda **kw: seen.append(kw["url"]))
+    code, out, _ = run(["doctor", "--online"], capsys)
+    assert code == 0
+    assert seen == list(HOSTS)
+    assert "✓ HTTPS to api.anthropic.com is reachable and trusted" in out
+    assert "✓ HTTPS to platform.claude.com is reachable and trusted" in out
+
+
+def test_doctor_offline_never_probes_the_network(healthy, monkeypatch, capsys):
+    from cc_switcher import http_transport
+
+    monkeypatch.setattr(http_transport, "probe_anthropic", lambda **kw: pytest.fail("probed without --online"))
+    code, out, _ = run(["doctor"], capsys)
+    assert code == 0 and "HTTPS to" not in out
+
+
+def test_doctor_online_tells_an_untrusted_proxy_from_being_offline(healthy, monkeypatch, capsys):
+    from cc_switcher import http_transport
+
+    def proxy(**kw):
+        raise http_transport.NetworkUnavailable("tls_untrusted")
+
+    monkeypatch.setattr(http_transport, "probe_anthropic", proxy)
+    code, out, _ = run(["doctor", "--online"], capsys)
+    assert code == 1
+    assert "✗ HTTPS to api.anthropic.com: a certificate this Mac does not trust" in out
+    assert "System keychain" in out and "security verify-cert" in out
+    assert "internet connection" not in out
+
+    def offline(**kw):
+        raise http_transport.NetworkUnavailable("network")
+
+    monkeypatch.setattr(http_transport, "probe_anthropic", offline)
+    code, out, _ = run(["doctor", "--online"], capsys)
+    assert code == 1
+    assert "✗ HTTPS to api.anthropic.com: could not connect" in out
+    assert "System keychain" not in out

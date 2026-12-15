@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import socket
+import ssl
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -263,6 +264,13 @@ def test_other_http_errors_carry_their_code(status):
 )
 def test_network_failures(error):
     assert fetch_error(raises=error).code == "network"
+
+
+def test_untrusted_proxy_certificate_is_reported_as_tls_not_as_offline():
+    cert = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate")
+    assert fetch_error(raises=urllib.error.URLError(cert)).code == "tls_untrusted"
+    assert fetch_error(raises=cert).code == "tls_untrusted"
+    assert "CERTIFICATE" not in str(fetch_error(raises=cert))
 
 
 def test_non_200_success_status_is_an_http_error():

@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
-from cc_switcher import creds, fsutil, keychain, oauth, paths, refresh_schedule, store
+from cc_switcher import creds, fsutil, http_transport, keychain, oauth, paths, refresh_schedule, store
 from cc_switcher.models import Account
 
 logger = logging.getLogger(__name__)
@@ -192,8 +192,15 @@ def access_token_for(
     from cc_switcher import claude_refresh
 
     with fsutil.app_lock():
-        claude_refresh.guard_locked()
-        claude_refresh.guard_no_login_locked()
+        # A recovery journal or login marker blocks every credential MUTATION (saving a kept login,
+        # renewing), but reading a token that is already valid changes nothing. Without this split one
+        # stuck journal turned every account's usage into "recovery required", valid tokens included.
+        blocked: Exception | None = None
+        try:
+            claude_refresh.guard_locked()
+            claude_refresh.guard_no_login_locked()
+        except Exception as exc:  # any failure to verify "no journal" must still block mutations
+            blocked = exc
         live = _live_login()
         known_live = live if isinstance(live, dict) else None
         if known_live is not None and creds.login_account_id(known_live) == account.id:
@@ -201,7 +208,11 @@ def access_token_for(
 
         # A write-back an earlier call couldn't confirm (N2). Only reached when the account is
         # not live, so a kept login is never used for a live account (I3).
-        _save_kept_login_locked(account)
+        if blocked is not None:
+            if _pending_kept_login_locked(account) is not None:
+                raise blocked
+        else:
+            _save_kept_login_locked(account)
         login = _saved_login(account)
 
         # Defence in depth for I3: a saved login that shares its refresh token with the live one
@@ -215,6 +226,9 @@ def access_token_for(
 
         if not oauth.is_expired(login, skew_seconds=SAVED_SKEW_SECONDS, now_ms=now_ms):
             return login["accessToken"]  # using a valid access token rotates nothing
+
+        if blocked is not None:
+            raise blocked  # an expired login needs a renewal, and renewals wait for recovery
 
         if live is _UNKNOWN:
             raise LiveLoginUnreadable(
@@ -253,10 +267,13 @@ def access_token_for(
                 return False
             try:
                 claude_refresh.guard_retry_locked(other, other_login)
-            except claude_refresh.RetryBlocked:
+            except (claude_refresh.RetryBlocked, claude_refresh.NeedsLogin):
                 return False
             return True
 
+        # Do not start a Claude child (which consumes plan usage and may be blamed for a dead network)
+        # when Anthropic cannot be reached over verified HTTPS: say so, and retry on a later poll.
+        http_transport.probe_anthropic()
         refresh_schedule.reserve(account.id, is_eligible=still_eligible)
         try:
             # The engine returns only after verifying the saved successor, and leaves a

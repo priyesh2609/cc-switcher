@@ -57,7 +57,7 @@ If you already cloned the repository, fetch the pushed commit and check out the 
 
 ```bash
 ccs add --label work         # repeat for each other account, signing in separately
-ccs --version                # 0.2.4 trusts the macOS Keychain CAs (corporate proxies); also check the source commit above
+ccs --version                # 0.2.5: rejected logins no longer lock every account; works behind TLS-inspecting proxies; also check the source commit above
 ccs doctor
 ccs list
 ```
@@ -235,9 +235,13 @@ and sign in as `home`. The saved login is replaced; the label and the rest of th
 
 For example, `work` is inactive, its saved access token has expired, and experimental renewal is enabled. cc-switcher invokes Claude Code in a separate configuration and Keychain context; it does not automatically reauthenticate. If the renewal cannot complete, usage may remain stale or show an error. If Claude Code rotated credentials but Keychain failed, the old saved credentials may no longer work.
 
+If Claude Code rejects a saved login, it empties the private copy it was given (both tokens blank). cc-switcher recognises exactly that shape, deletes the empty copy, and pauses only that account: it is retried once after four hours, since the cause may have been a network or proxy problem. If it is rejected a second time, the account shows "Sign-in expired" and needs `ccs add`. Other accounts keep refreshing, and switching is not blocked. Before 0.2.5 this left a recovery journal that stopped every account.
+
 If the child was reaped and the successor safely saved but its result was an opaque failure, automatic retries for that account pause until its refresh grant changes, for example after sign-in or native rotation. If the child or credentials remain ambiguous, a journal and credential staging persist and block credential mutations. There is no automatic recovery or deletion; stop and seek help rather than retrying or removing files.
 
 Claude Code may use a plaintext recovery file with `0600` permissions in a private `0700` directory when Keychain fails. It can persist to permit recovery and contains secrets. Do not copy, share or delete it casually. A separate marker prevents renewal during `ccs add`; if that process crashes and leaves its marker behind, recovery may also require help.
+
+If you go back to an older cc-switcher after 0.2.5 recorded a rejected login, the older version cannot read the retry file and reports the retry gate as unreadable. Update again, or ask for help rather than deleting `claude-refresh-retry-blocks.json` by hand.
 
 ### Usage shows "stale"
 
@@ -259,7 +263,9 @@ While an account waits, its last good usage may remain visible as stale. If sche
 - The menu bar reuses a successful sample less than 60 seconds old. For example, three refresh actions within nine seconds use one usage response; the old code made three requests. Explicit CLI refreshes still request fresh data, subject to backoff.
 - Redacted 429 diagnostics go to `~/Library/Logs/cc-switcher/menubar.err.log`: time, a hashed account reference, endpoint, status, allowlisted error type and retry wait. They never contain tokens, response bodies, or server free text. `ccs usage <account> --json` includes the same account reference when details are available.
 - "offline": no connection, or Anthropic could not be reached. It clears by itself once the network is back.
-- Behind a TLS-inspecting corporate proxy (Netskope, Zscaler and similar): cc-switcher verifies certificates against the macOS trust store, so it works once IT has installed the proxy's root CA in the Keychain. Check with `security verify-cert -c <proxy-ca.pem> -p basic`. Versions before 0.2.4 used only OpenSSL's bundled certificates and showed "offline" whenever the proxy intercepted the request. The proxy can read the requests it decrypts, including the bearer token they carry.
+- Behind a TLS-inspecting corporate proxy (Netskope, Zscaler and similar): cc-switcher verifies certificates against the macOS trust store, so it works once IT has installed the proxy's root CA in the Keychain; you do not need to turn the proxy off. Check with `security verify-cert -c <proxy-ca.pem> -p basic`. Versions before 0.2.4 used only OpenSSL's bundled certificates and showed "offline" whenever the proxy intercepted the request. The proxy can read the requests it decrypts, including the bearer token they carry.
+- `ccs doctor --online` tests HTTPS to `api.anthropic.com` and `platform.claude.com` and says whether a certificate this Mac does not trust is in the way ("proxy certificate untrusted") or the connection itself fails ("offline"). Before starting an inactive-account renewal, cc-switcher runs the same check and skips the renewal, without starting Claude Code, while Anthropic cannot be reached; it retries on a later poll.
+- `scripts/install.sh` sets `UV_SYSTEM_CERTS=1` so `uv` also trusts the macOS keychain; without it `uv` fails with `invalid peer certificate: UnknownIssuer` behind such a proxy. Set `UV_SYSTEM_CERTS=0` to turn that off. For other `uv` commands, run `export UV_SYSTEM_CERTS=1` first.
 - "token needs refresh": the active account's token has expired. cc-switcher does not directly refresh the live login; use Claude Code with that account, then retry usage. If the login cannot be renewed, sign-in again may be necessary.
 - "unexpected reply" or an HTTP error that does not go away: check for a cc-switcher update; Claude Code or Anthropic may have changed the endpoint.
 

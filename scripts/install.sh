@@ -10,6 +10,12 @@
 # Written for the bash 3.2 that ships with macOS.
 set -euo pipefail
 
+# uv ships its own CA bundle. Behind a TLS-inspecting proxy (Netskope, Zscaler ...) that makes every uv
+# download fail with "UnknownIssuer", because the proxy's root CA lives only in the macOS keychain.
+# Use the system trust store unless the caller chose otherwise (UV_SYSTEM_CERTS=0 turns this off).
+: "${UV_SYSTEM_CERTS:=1}"
+export UV_SYSTEM_CERTS
+
 ORIGINAL_PATH="${PATH}"  # what the user's shell had, before this script adds anything
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"

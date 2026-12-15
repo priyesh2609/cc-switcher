@@ -106,6 +106,14 @@ def block_side_effects(monkeypatch):
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", _no_network)
 
 
+@pytest.fixture(autouse=True)
+def offline_probe_always_passes(monkeypatch):
+    """The pre-renewal network probe would reach the real Anthropic hosts; tests that exercise it replace this."""
+    from cc_switcher import http_transport
+
+    monkeypatch.setattr(http_transport, "probe_anthropic", lambda **kwargs: None, raising=False)
+
+
 # ----------------------------------------------------------------------------- sample data
 
 ACCOUNT_A = ("aaaaaaaa-0000-0000-0000-000000000001", "0000000a-0000-0000-0000-00000000000a")

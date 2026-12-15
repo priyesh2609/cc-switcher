@@ -852,3 +852,184 @@ def test_retry_block_expires_after_an_hour_and_legacy_blocks_are_released(setup,
         # A block written by 0.2.0-0.2.2 has no timestamp; those were caused by the HOME defect.
         engine._durable_json(engine._retry_file(), {"version": 1, "blocks": {engine._account_ref(account): {"grant_fingerprint": engine._grant_fingerprint(old), "reason": "cli_outcome_unknown"}}})
         engine.guard_retry_locked(account, old)
+
+
+# --- 0.2.5: a child that clears its login means Claude rejected the grant, not "recover by hand" ---
+# Observed on a real Mac: Claude Code rewrote the isolated item with accessToken "", refreshToken "" and
+# expiresAt 0 (profile fields kept). That used to look like corruption and locked every account.
+
+def cleared_item(login):
+    return creds.saved_item(dict(login, accessToken="", refreshToken="", expiresAt=0))
+
+
+def run_clearing_child(engine, account, old, monkeypatch, fake_keychain, *, expect):
+    created = []
+
+    def clear(args, kw):
+        created.append((isolated_service(kw), Path(kw["env"]["CLAUDE_CONFIG_DIR"])))
+        fake_keychain.put_json(created[-1][0], cleared_item(old))
+
+    calls = spawn(monkeypatch, clear)
+    with fsutil.app_lock(), pytest.raises(expect):
+        engine.refresh_locked(account, old)
+    return calls, created
+
+
+def test_cleared_child_login_releases_the_journal_and_pauses_only_this_account(setup, monkeypatch, fake_keychain):
+    engine, account, old = setup
+    live_before = copy.deepcopy(fake_keychain.items[paths.claude_keychain_service()])
+    calls, created = run_clearing_child(engine, account, old, monkeypatch, fake_keychain, expect=engine.LoginRejected)
+    service, directory = created[0]
+    assert len(calls) == 1
+    assert not journal().exists()                       # nothing is globally locked any more
+    with fsutil.app_lock():
+        engine.guard_locked()
+    assert fake_keychain.get_json(service) is None      # the blank copy and its directory are gone
+    assert not directory.exists()
+    assert fake_keychain.get_json(account.keychain_service) == {"claudeAiOauth": old}
+    assert fake_keychain.items[paths.claude_keychain_service()] == live_before
+    with fsutil.app_lock(), pytest.raises(engine.LoginRejected):
+        engine.guard_retry_locked(account, old)         # but this grant is not retried at once
+    assert "sk-ant-" not in (paths.app_dir() / "claude-refresh-retry-blocks.json").read_text()
+
+
+def test_cleared_login_is_retried_after_a_few_hours_and_a_second_clear_needs_sign_in(setup, monkeypatch, fake_keychain, samples):
+    engine, account, old = setup
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(engine.time, "time", lambda: clock[0])
+    run_clearing_child(engine, account, old, monkeypatch, fake_keychain, expect=engine.LoginRejected)
+
+    clock[0] += 3 * 3600                                # still inside the pause
+    with fsutil.app_lock(), pytest.raises(engine.LoginRejected):
+        engine.guard_retry_locked(account, old)
+
+    clock[0] += 3600 + 1                                # past it: one more attempt is allowed
+    with fsutil.app_lock():
+        engine.guard_retry_locked(account, old)
+    calls, _ = run_clearing_child(engine, account, old, monkeypatch, fake_keychain, expect=engine.NeedsLogin)
+    assert len(calls) == 1
+    assert not journal().exists()
+
+    clock[0] += 100 * 3600                              # rejected twice: no timed retry any more
+    with fsutil.app_lock(), pytest.raises(engine.NeedsLogin):
+        engine.guard_retry_locked(account, old)
+
+    relogin = samples.make_login(samples.ACCOUNT_A, "relogin")   # signing in again changes the grant
+    fake_keychain.put_json(account.keychain_service, creds.saved_item(relogin))
+    with fsutil.app_lock():
+        engine.guard_retry_locked(account, relogin)
+
+
+def test_successful_renewal_after_a_pause_forgets_the_earlier_rejection(setup, monkeypatch, fake_keychain, samples):
+    engine, account, old = setup
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(engine.time, "time", lambda: clock[0])
+    run_clearing_child(engine, account, old, monkeypatch, fake_keychain, expect=engine.LoginRejected)
+    clock[0] += 4 * 3600 + 1
+    rotated = samples.make_login(samples.ACCOUNT_A, "rotated")
+    spawn(monkeypatch, lambda args, kw: fake_keychain.put_json(isolated_service(kw), creds.saved_item(rotated)))
+    with fsutil.app_lock():
+        assert engine.refresh_locked(account, old) == rotated
+    assert json.loads((paths.app_dir() / "claude-refresh-retry-blocks.json").read_text())["blocks"] == {}
+
+
+@pytest.mark.parametrize("case", ["real-successor-in-file", "seed-copy-in-file", "foreign-identity", "extra-top-level-key", "only-refresh-cleared"])
+def test_anything_but_a_clean_cleared_login_still_needs_manual_recovery(setup, monkeypatch, fake_keychain, samples, case):
+    engine, account, old = setup
+
+    def child(args, kw):
+        service, directory = isolated_service(kw), Path(kw["env"]["CLAUDE_CONFIG_DIR"])
+        item = cleared_item(old)
+        if case == "real-successor-in-file":
+            fake_keychain.put_json(service, item)
+            fsutil.atomic_write_json(directory / ".credentials.json", creds.saved_item(samples.make_login(samples.ACCOUNT_A, "r2")))
+        elif case == "seed-copy-in-file":
+            fake_keychain.put_json(service, item)
+            fsutil.atomic_write_json(directory / ".credentials.json", creds.saved_item(old))
+        elif case == "foreign-identity":
+            fake_keychain.put_json(service, cleared_item(samples.make_login(samples.ACCOUNT_B, "other")))
+        elif case == "extra-top-level-key":
+            fake_keychain.put_json(service, dict(item, mcpOAuth={"x": {}}))
+        else:
+            fake_keychain.put_json(service, creds.saved_item(dict(old, refreshToken="", expiresAt=0)))
+
+    spawn(monkeypatch, child)
+    with fsutil.app_lock(), pytest.raises(engine.RecoveryRequired):
+        engine.refresh_locked(account, old)
+    assert journal().exists()
+    assert fake_keychain.get_json(account.keychain_service) == {"claudeAiOauth": old}
+
+
+def test_opaque_failure_after_a_pause_keeps_the_rejection_count(setup, monkeypatch, fake_keychain):
+    engine, account, old = setup
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(engine.time, "time", lambda: clock[0])
+    run_clearing_child(engine, account, old, monkeypatch, fake_keychain, expect=engine.LoginRejected)
+    clock[0] += 4 * 3600 + 1
+    spawn(monkeypatch, code=1)  # the retry fails opaquely, leaving the login as it was seeded
+    with fsutil.app_lock(), pytest.raises(engine.RefreshFailed):
+        engine.refresh_locked(account, old)
+    clock[0] += 4 * 3600 + 1
+    run_clearing_child(engine, account, old, monkeypatch, fake_keychain, expect=engine.NeedsLogin)  # strike two, not one
+
+
+def test_saved_login_changing_during_the_child_run_keeps_recovery(setup, monkeypatch, fake_keychain, samples):
+    engine, account, old = setup
+    replaced = samples.make_login(samples.ACCOUNT_A, "signed-in-meanwhile")
+
+    def clear_and_resign(args, kw):
+        fake_keychain.put_json(isolated_service(kw), cleared_item(old))
+        fake_keychain.put_json(account.keychain_service, creds.saved_item(replaced))
+
+    spawn(monkeypatch, clear_and_resign)
+    with fsutil.app_lock(), pytest.raises(engine.RecoveryRequired):
+        engine.refresh_locked(account, old)
+    assert journal().exists()
+    assert fake_keychain.get_json(account.keychain_service) == {"claudeAiOauth": replaced}
+
+
+@pytest.mark.parametrize("row", [
+    {"reason": "cli_login_cleared", "blocked_at": 1.0},                           # no strikes
+    {"reason": "cli_login_cleared", "strikes": 1},                                # no blocked_at
+    {"reason": "cli_login_cleared", "blocked_at": 1.0, "strikes": 0},
+    {"reason": "cli_login_cleared", "blocked_at": 1.0, "strikes": True},
+    {"reason": "cli_login_cleared", "blocked_at": 1.0, "strikes": "2"},
+    {"reason": "something_else", "blocked_at": 1.0},
+])
+def test_malformed_retry_rows_are_never_trusted(setup, row):
+    engine, account, old = setup
+    fingerprint = hashlib.sha256(old["refreshToken"].encode()).hexdigest()
+    fsutil.atomic_write_json(
+        paths.app_dir() / "claude-refresh-retry-blocks.json",
+        {"version": 1, "blocks": {hashlib.sha256(account.id.encode()).hexdigest(): {"grant_fingerprint": fingerprint, **row}}},
+    )
+    with fsutil.app_lock(), pytest.raises(engine.RecoveryRequired):
+        engine.guard_retry_locked(account, old)
+
+
+def test_retry_rows_written_by_the_previous_version_still_apply(setup, monkeypatch):
+    engine, account, old = setup
+    monkeypatch.setattr(engine.time, "time", lambda: 1_800_000_000.0)
+    fingerprint = hashlib.sha256(old["refreshToken"].encode()).hexdigest()
+    fsutil.atomic_write_json(
+        paths.app_dir() / "claude-refresh-retry-blocks.json",
+        {"version": 1, "blocks": {hashlib.sha256(account.id.encode()).hexdigest(): {
+            "grant_fingerprint": fingerprint, "reason": "cli_outcome_unknown", "blocked_at": 1_800_000_000.0 - 600}}},
+    )
+    with fsutil.app_lock(), pytest.raises(engine.RetryBlocked):
+        engine.guard_retry_locked(account, old)
+
+
+def test_failing_to_forget_a_block_does_not_undo_a_completed_renewal(setup, monkeypatch, fake_keychain, samples):
+    engine, account, old = setup
+    rotated = samples.make_login(samples.ACCOUNT_A, "rotated")
+    spawn(monkeypatch, lambda args, kw: fake_keychain.put_json(isolated_service(kw), creds.saved_item(rotated)))
+
+    def cannot_write(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(engine, "_forget_retry_block", cannot_write)
+    with fsutil.app_lock():
+        assert engine.refresh_locked(account, old) == rotated
+        engine.guard_locked()
+    assert fake_keychain.get_json(account.keychain_service) == {"claudeAiOauth": rotated}

@@ -233,7 +233,9 @@ def _get_json(url: str, access_token: str, *, opener: Any, timeout: float) -> di
             pass
         raise error from None
     except (OSError, TimeoutError, urllib.error.URLError, http.client.HTTPException) as exc:
-        raise UsageError("network", f"Could not reach the usage endpoint ({type(exc).__name__}).") from None
+        code = http_transport.classify_transport_error(exc)
+        what = "does not trust its certificate" if code == "tls_untrusted" else "could not be reached"
+        raise UsageError(code, f"The usage endpoint {what} ({type(exc).__name__}).") from None
     finally:
         if response is not None and hasattr(response, "close"):
             try:
