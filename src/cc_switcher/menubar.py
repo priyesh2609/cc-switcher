@@ -61,23 +61,42 @@ def _pct(window: Any) -> str:
     return f"{window.utilization:.0f}%"
 
 
+def _has_value(window: Any) -> bool:
+    return window is not None and window.utilization is not None
+
+
+def _spend(snapshot: Any) -> str:
+    """Extra-usage dollars spent so far this billing period, or "—" when the account reports none."""
+    extra = getattr(snapshot, "extra_usage", None)
+    used = getattr(extra, "used_credits", None)
+    return "—" if used is None else cli.extra_money(used, extra)
+
+
 def title_text(snapshot: Any, mode: str, stale: bool = False) -> str:
     """Text shown next to the menu bar icon: usage of the active account, per ``menubar_title``.
 
     ``stale`` (the last refresh failed, these are the last good numbers) adds a trailing ``~``
     so the number never looks current; the first menu line explains it.
+
+    Some plans report no five-hour session figure. Instead of ``—`` the title then falls back:
+    to the weekly percentage, suffixed ``wk`` so it is not read as a session figure (Max/Ultra), else
+    to the extra-usage dollars spent so far this period (usage-based Enterprise seats). Choosing the
+    ``weekly`` mode yourself shows the bare percentage, as before.
     """
     if mode == "none" or snapshot is None:
         return ""
     if not snapshot.ok:
         return f" {WARN}"
     session, weekly = _pct(snapshot.session), _pct(snapshot.weekly)
+    has_session, has_weekly = _has_value(snapshot.session), _has_value(snapshot.weekly)
     mark = TILDE if stale else ""
+    if not has_session and not has_weekly:
+        return f" {_spend(snapshot)}{mark}"
     if mode == "weekly":
         return f" {weekly}{mark}"
     if mode == "both":
-        return f" {session} · {weekly}{mark}"
-    return f" {session}{mark}"
+        return f" {session} · {weekly}{mark}" if has_session else f" {weekly} wk{mark}"
+    return f" {session}{mark}" if has_session else f" {weekly} wk{mark}"
 
 
 def stale_banner(entry: dict[str, Any] | None, mode: str) -> str | None:

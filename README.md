@@ -83,7 +83,7 @@ Run `ccs` with no command to list accounts. Exit codes: 0 ok, 1 error, 2 bad usa
 
 ## The menu bar app
 
-The title shows the active account's usage (`menubar_title` setting: `none`, `session`, `weekly` or `both`). The menu has one section per account, the active one marked `◉` and the others `○`, with that account's usage lines indented underneath. Click an account to switch to it.
+The title shows the active account's usage (`menubar_title` setting: `none`, `session`, `weekly` or `both`). Plans that report no five-hour session figure fall back instead of showing `—`: Max/Ultra accounts show the weekly percentage (for example `83% wk`), and usage-based Enterprise seats show the extra-usage dollars spent so far this billing period. The menu has one section per account, the active one marked `◉` and the others `○`, with that account's usage lines indented underneath. Click an account to switch to it.
 
 Limit resets appear as a `Resets: 1 left (weekly) · use by Tue 03 Dec` line. When an account is at a limit and has a reset it can use right now, the line starts with ⚡. To use one, run `/limit-reset` inside Claude Code; cc-switcher does not do it for you.
 

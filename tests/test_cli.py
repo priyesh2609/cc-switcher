@@ -1092,6 +1092,50 @@ def test_title_text(mode, expected):
     assert menubar.title_text(make_snapshot(), mode) == expected
 
 
+def _snapshot_without(*, session, weekly, extra):
+    windows = tuple(w for w in (
+        models.UsageWindow("five_hour", "Session (5h)", 42.0, FAR) if session else None,
+        models.UsageWindow("seven_day", "Weekly", 83.0, FAR) if weekly else None,
+    ) if w)
+    return models.UsageSnapshot(
+        ID_A, models.utcnow(), True, windows=windows,
+        extra_usage=models.ExtraUsage(True, 500000, 46319, 9.2638, "USD", decimal_places=2) if extra else None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("session", " 83% wk"), ("weekly", " 83%"), ("both", " 83% wk"), ("none", "")],
+)
+def test_title_shows_weekly_when_the_plan_has_no_session_figure(mode, expected):
+    snap = _snapshot_without(session=False, weekly=True, extra=False)
+    assert menubar.title_text(snap, mode) == expected
+    if expected:
+        assert menubar.title_text(snap, mode, stale=True) == expected + "~"
+
+
+@pytest.mark.parametrize("mode", ["session", "weekly", "both"])
+def test_title_shows_dollars_spent_when_the_plan_has_no_percentages(mode):
+    snap = _snapshot_without(session=False, weekly=False, extra=True)
+    assert menubar.title_text(snap, mode) == " $463.19"
+    assert menubar.title_text(snap, mode, stale=True) == " $463.19~"
+
+
+def test_title_is_a_dash_when_there_is_nothing_to_show():
+    assert menubar.title_text(_snapshot_without(session=False, weekly=False, extra=False), "session") == " —"
+    no_amount = models.UsageSnapshot(ID_A, models.utcnow(), True, extra_usage=models.ExtraUsage(True, None, None, None, "USD"))
+    assert menubar.title_text(no_amount, "session") == " —"
+
+
+def test_title_keeps_its_old_shape_when_the_session_figure_exists():
+    both = _snapshot_without(session=True, weekly=True, extra=True)
+    assert menubar.title_text(both, "session") == " 42%"
+    assert menubar.title_text(both, "both") == " 42% · 83%"
+    only_session = _snapshot_without(session=True, weekly=False, extra=True)
+    assert menubar.title_text(only_session, "both") == " 42% · —"  # unchanged behaviour
+    assert menubar.title_text(only_session, "weekly") == " —"
+
+
 def test_title_text_for_missing_and_failed_snapshots():
     assert menubar.title_text(None, "session") == ""
     assert menubar.title_text(make_snapshot(ok=False, error="network"), "session") == f" {menubar.WARN}"

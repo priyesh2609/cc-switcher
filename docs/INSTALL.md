@@ -57,7 +57,7 @@ If you already cloned the repository, fetch the pushed commit and check out the 
 
 ```bash
 ccs add --label work         # repeat for each other account, signing in separately
-ccs --version                # 0.2.5: rejected logins no longer lock every account; works behind TLS-inspecting proxies; also check the source commit above
+ccs --version                # 0.2.6: the menu bar title shows weekly % or dollars spent when a plan has no session figure; also check the source commit above
 ccs doctor
 ccs list
 ```
